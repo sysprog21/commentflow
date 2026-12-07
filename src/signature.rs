@@ -244,8 +244,15 @@ pub(crate) fn manpage_relocate_target(
     }
     let decl = parent.child_by_field_name("declarator")?;
     let body = parent.child_by_field_name("body")?;
+    let line_start = line_start_before(source, parent.start_byte());
+
+    // Something ahead of the function on its line (the tail of another comment,
+    // say) would make the insertion point fall inside it.
+    if !source[line_start..parent.start_byte()].trim().is_empty() {
+        return None;
+    }
     if node.start_byte() >= decl.end_byte() && node.end_byte() <= body.start_byte() {
-        Some(line_start_before(source, parent.start_byte()))
+        Some(line_start)
     } else {
         None
     }

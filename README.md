@@ -40,7 +40,9 @@ Tool directives stay intact. `// clang-format off`, `// NOLINT`,
 `cppcheck-suppress`, Frama-C ACSL `/*@ ... */`, `// IWYU pragma:`,
 `# shellcheck disable=`, `/// cbindgen:`, and similar directives are machine
 instructions, not prose. Reflowing one can move it away from the line it guards,
-so these comments pass through untouched. The one layout fix applied to a
+so these comments pass through untouched. For the same reason, wrapping prose
+that merely names one of these tools does not start a line with the name, where
+the tool would obey it. The one layout fix applied to a
 multi-line Frama-C ACSL block is moving a glued closing `*/` onto its own line,
 under the opener's `*`. Every token of the annotation survives; the only bytes
 that move with the closer are the horizontal spaces that sat in front of it,
@@ -69,7 +71,8 @@ one spacing rule:
 - Decorative bookends: `/* ---- name ---- */` collapses to its label. A run
   on only one side is treated as content and left alone.
 - Doxygen to kernel-doc: `\param name desc` becomes `@name : desc`;
-  `\return desc` becomes a blank-separated `Return desc`. C and C++ only.
+  `\return desc` becomes a blank-separated `Return desc`. C and C++ only, and
+  skipped when a list, table, or fence sits under a tag.
 - X11 manual pages: A `DESCRIPTION` / `RETURNS` block wedged between a
   signature and its `{` is cleaned and hoisted above the function.
 - Drifted parameter comments: `f(int a, /* the b */ int b) /* the c */`
@@ -118,10 +121,32 @@ cat foo.c | commentflow - --lang c # filter mode
 
 Directory arguments are walked recursively, extension-gated, and never follow
 symlinks. `--files-from <file|->` reads a newline- or NUL-delimited path list.
+A symlink to a file named on the command line is followed to its target; a
+symlink to a directory is not walked. A path in a
+`--files-from` list that a symlink (itself or a parent directory) takes outside
+the current directory is skipped with a warning.
 
-The column limit comes from the nearest `.clang-format` (`ColumnLimit`, default:
-80), discovered by walking upward from the file. The same value governs Rust,
-shell, and assembly sources. There is no `rustfmt.toml` or shfmt config parsing.
+A rewrite replaces the file atomically. On Unix it carries over the owner,
+group, mode, and extended attributes, POSIX ACLs included, and refuses
+hard-linked files; Windows gets neither. macOS ACLs are not carried over,
+integrity signatures (`security.ima`, `security.evm`) are dropped because they
+describe the old content, and other attributes outside `system.` and
+`security.` are copied on a best-effort basis. Ownership can change where only
+root could keep it: rewriting another user's file that you have write access to
+makes it yours, and a group you cannot assign is replaced only when the file
+grants its group exactly what it grants everyone else and has no setgid bit or
+ACL. A read-only file, a file with more than one hard link, or one whose access
+control cannot otherwise be preserved is left untouched and reported, with exit
+status 2.
+
+The column limit comes from `.clang-format` or `_clang-format` (`ColumnLimit`,
+default: 80). For a file under the current directory it is the nearest one,
+walking upward from the file. For a file outside the current directory, the walk
+starts at the current directory and its result takes precedence; the file's own
+ancestors are consulted only when that walk finds nothing. Stdin walks from the
+current directory. A style file that exists but cannot be read, is not a regular
+file, or exceeds 1 MiB is an error. The same value governs Rust, shell, and
+assembly sources. There is no `rustfmt.toml` or shfmt config parsing.
 `--column-limit N` overrides discovery; `--column-limit 0` disables reflow.
 
 Supported extensions: `.c` `.h` `.m` `.cc` `.cpp` `.cxx` `.c++` `.hh` `.hpp`

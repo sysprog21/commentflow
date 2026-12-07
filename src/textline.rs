@@ -317,6 +317,25 @@ pub(crate) enum BookendKind {
 }
 
 pub(crate) fn bookend_match(body: &str) -> Option<BookendKind> {
+    // Banners nest ("=== --- Title --- ==="). Peel the layers now, or each run
+    // strips one more. Bounded because every layer rescans the label and no
+    // real banner is this deep.
+    let mut found = bookend_layer(body)?;
+    for _ in 0..=8 {
+        let BookendKind::Labeled(label) = &found else {
+            return Some(found);
+        };
+        match bookend_layer(label) {
+            Some(inner) => found = inner,
+            None => return Some(found),
+        }
+    }
+
+    // Deeper than that, leave the line alone rather than strip it in stages.
+    None
+}
+
+fn bookend_layer(body: &str) -> Option<BookendKind> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
@@ -469,6 +488,25 @@ fn looks_like_ascii_art_frame_line(t: &str) -> bool {
     pipe_wall || star_wall
 }
 
+/// Length of a "////" run, which is a plain line comment in every language here
+/// and never the "///" doc marker plus a "/" of content. Rustdoc rejects a doc
+/// comment where nothing can be documented, so promoting one breaks the build.
+pub(crate) fn long_slash_run(text: &str) -> Option<usize> {
+    let run = text.bytes().take_while(|&b| b == b'/').count();
+    (run >= 4).then_some(run)
+}
+
+/// The "//" family marker "text" opens with. Longest first, so "///" wins over
+/// "//".
+pub(crate) fn slash_marker(text: &str) -> Option<&str> {
+    if let Some(run) = long_slash_run(text) {
+        return Some(&text[..run]);
+    }
+    ["///", "//!", "//"]
+        .into_iter()
+        .find(|m| text.starts_with(m))
+}
+
 /// A line body of the form "@name:" or "@name :", the kernel-doc parameter
 /// shape convert_kernel_doc produces. "name" is "[A-Za-z0-9_]+".
 pub(crate) fn is_kernel_doc_tag(s: &str) -> bool {
@@ -494,6 +532,7 @@ pub(crate) fn split_at_return_boundary(body: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut last = 0usize;
     let bytes = body.as_bytes();
+    let mut regions = Regions::new(body);
     for (i, &b) in bytes.iter().enumerate() {
         if !matches!(b, b'.' | b'!' | b'?') {
             continue;
@@ -508,7 +547,7 @@ pub(crate) fn split_at_return_boundary(body: &str) -> Vec<String> {
         if j > i + 1
             && is_return_token_start(&body[j..])
             && !is_list_ordinal_dot(body, i, b as char)
-            && !is_inside_bracket_or_quote(body, i)
+            && !regions.contains(i)
         {
             segments.push(body[last..j].trim().to_string());
             last = j;
@@ -524,43 +563,71 @@ pub(crate) fn split_at_return_boundary(body: &str) -> Vec<String> {
     segments
 }
 
-/// True when "pos" sits inside a parenthetical or a quotation. A sentence end
-/// there is not a paragraph boundary: splitting orphans the closing delimiter
-/// onto a new paragraph, so "(the allocator can fail. Return codes are listed
-/// above)" would break into two paragraphs with a stray ")" opening the second.
-/// Found by running this tool on its own source, where a doc comment quoting an
-/// example ("2. Return the pointer") was split apart mid-quote.
+/// Tracks whether a position sits inside a parenthetical or a quotation. A
+/// sentence end there is not a paragraph boundary: splitting orphans the
+/// closing
+/// delimiter onto a new paragraph, so "(the allocator can fail.
+///
+/// Return codes are
+/// listed above)" would break into two paragraphs with a stray ")" opening the
+/// second. Found by running this tool on its own source, where a doc comment
+/// quoting an example ("2. Return the pointer") was split apart mid-quote.
 ///
 /// Only the double-quote character counts as a quote. An apostrophe in
 /// ordinary prose ("don't") would otherwise toggle the state and suppress every
 /// later split in the paragraph.
-fn is_inside_bracket_or_quote(body: &str, pos: usize) -> bool {
-    let mut depth = 0i32;
-    let mut in_quote = false;
-    let mut escaped = false;
-    for ch in body[..pos].chars() {
-        match ch {
-            '\\' => {
-                escaped = !escaped;
-                continue;
-            }
-            '"' if !escaped => in_quote = !in_quote,
-            '(' | '[' | '{' if !in_quote => depth += 1,
-            ')' | ']' | '}' if !in_quote => depth = (depth - 1).max(0),
-            _ => {}
+///
+/// Queries must move forward: the scan resumes where the last one stopped,
+/// which
+/// keeps a paragraph full of candidate boundaries linear.
+struct Regions<'a> {
+    body: &'a str,
+    scanned: usize,
+    depth: usize,
+    in_quote: bool,
+    escaped: bool,
+    last_quote: Option<usize>,
+    last_closer: Option<usize>,
+}
+
+impl<'a> Regions<'a> {
+    fn new(body: &'a str) -> Self {
+        Regions {
+            body,
+            scanned: 0,
+            depth: 0,
+            in_quote: false,
+            escaped: false,
+            last_quote: body.rfind('"'),
+            last_closer: body.rfind([')', ']', '}']),
         }
-        escaped = false;
     }
 
-    // An opener with no closer after "pos" was never a region. Prose routinely
-    // writes a lone inch mark or a lone opening paren that never pairs up;
-    // requiring the closer keeps one stray delimiter from disabling the Return
-    // rule for every later sentence in the paragraph.
-    let rest = &body[pos..];
-    if in_quote {
-        return rest.contains('"');
+    fn contains(&mut self, pos: usize) -> bool {
+        for ch in self.body[self.scanned..pos].chars() {
+            match ch {
+                '\\' => {
+                    self.escaped = !self.escaped;
+                    continue;
+                }
+                '"' if !self.escaped => self.in_quote = !self.in_quote,
+                '(' | '[' | '{' if !self.in_quote => self.depth += 1,
+                ')' | ']' | '}' if !self.in_quote => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+            self.escaped = false;
+        }
+        self.scanned = pos;
+
+        // An opener with no closer after "pos" was never a region. Prose
+        // routinely writes a lone inch mark or a lone opening paren that never
+        // pairs up; requiring the closer keeps one stray delimiter from
+        // disabling the Return rule for every later sentence in the paragraph.
+        if self.in_quote {
+            return self.last_quote >= Some(pos);
+        }
+        self.depth > 0 && self.last_closer >= Some(pos)
     }
-    depth > 0 && rest.contains([')', ']', '}'])
 }
 
 /// True when the "." at "dot" ends a numbered-list marker ("1.", "2.") rather

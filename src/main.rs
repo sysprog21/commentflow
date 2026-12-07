@@ -7,11 +7,11 @@
 
 use anyhow::{Context, Result, bail};
 use std::borrow::Cow;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use commentflow::cli::{Args, Mode};
+use commentflow::cli::{Args, Mode, write_stdout};
 use commentflow::config::Resolved;
 use commentflow::parse::{Language, ParserPool};
 use commentflow::{config, diff, parse, rewrite};
@@ -101,8 +101,17 @@ fn run(args: Args) -> Result<ExitCode> {
 fn collect_inputs(args: &Args) -> Result<Vec<Input>> {
     let mut out = Vec::new();
     if let Some(spec) = &args.files_from {
+        let cwd = std::fs::canonicalize(".").context("resolve current working directory")?;
         for s in read_path_list(spec)? {
-            resolve_path_arg(Path::new(&s), &mut out)?;
+            let path = Path::new(&s);
+            if let Some(target) = symlink_leaving_cwd(path, &cwd) {
+                eprintln!(
+                    "commentflow: {s}: warning: skipping path that a symlink takes outside the current directory, to {}",
+                    target.display()
+                );
+                continue;
+            }
+            resolve_path_arg(path, &mut out)?;
         }
         return Ok(out);
     }
@@ -119,6 +128,41 @@ fn collect_inputs(args: &Args) -> Result<Vec<Input>> {
         resolve_path_arg(Path::new(p), &mut out)?;
     }
     Ok(out)
+}
+
+/// A list is usually generated ("git ls-files"), so nobody chose each entry,
+/// and a symlink in a checkout must not get a file elsewhere rewritten. A path
+/// typed on the command line is a choice, and is still followed. Returns the
+/// target of an entry to skip.
+///
+/// An entry is skipped when it resolves outside the current directory and
+/// either is itself a symlink or passes through one that sits inside the
+/// current directory. A list naming an outside file outright ("../x.c") means
+/// what it says.
+fn symlink_leaving_cwd(path: &Path, cwd: &Path) -> Option<PathBuf> {
+    // Rebuilt from components to drop a trailing "/", which would make the
+    // lstat below follow the link.
+    let bare: PathBuf = path.components().collect();
+    // A dangling link is left to fail like any other unreadable input.
+    let target = std::fs::canonicalize(&bare).ok()?;
+    if target.starts_with(cwd) {
+        return None;
+    }
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+
+    // Where a link sits is judged by what its directory resolves to, which also
+    // covers an absolute "$PWD" that goes through a symlink.
+    let sits_inside = |p: &Path| {
+        p.parent()
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .is_some_and(|dir| dir.starts_with(cwd))
+    };
+    let mut prefix = cwd.to_path_buf();
+    let through_a_link = bare.components().any(|c| {
+        prefix.push(c);
+        is_link(&prefix) && sits_inside(&prefix)
+    });
+    (through_a_link || is_link(&bare)).then_some(target)
 }
 
 /// A directory arg expands (recursively, extension-gated) into its supported
@@ -201,17 +245,6 @@ fn read_stdin() -> Result<String> {
     Ok(buf)
 }
 
-/// Write to stdout, treating a broken pipe as success. A Unix filter
-/// ("commentflow - ... | head") must exit cleanly when its reader goes away,
-/// not panic the way "print!" does on EPIPE.
-fn write_stdout(s: &str) -> Result<()> {
-    match std::io::stdout().write_all(s.as_bytes()) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn process_path(
     path: &Path,
     args: &Args,
@@ -219,6 +252,11 @@ fn process_path(
     pool: &mut ParserPool,
     config_cache: &mut config::ResolveCache,
 ) -> Result<bool> {
+    // Ahead of everything that opens the path, language detection included:
+    // reading a FIFO or a device can block or never end.
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        bail!("not a regular file");
+    }
     let lang = parse::detect_language(path)?;
 
     // One unified walk reads both ColumnLimit and the indent keys from the same
@@ -329,7 +367,7 @@ fn emit(
         Mode::Check => Ok(changed),
         Mode::Diff => {
             if changed {
-                diff::print_unified(source, &new_source, label);
+                diff::print_unified(source, &new_source, label)?;
             }
             Ok(false)
         }
@@ -341,14 +379,14 @@ fn emit(
                 // pass's ranges index the source it was planned against.
                 let line_count =
                     count_lines(&conversions, source) + count_lines(&replacements, &converted);
-                println!(
-                    "{}: {} comment range(s) would change ({} source line(s)); rerun without --dry-run to write",
+                write_stdout(&format!(
+                    "{}: {} comment range(s) would change ({} source line(s)); rerun without --dry-run to write\n",
                     label.display(),
                     conversions.len() + replacements.len(),
                     line_count
-                );
+                ))?;
             } else {
-                println!("{}: no changes", label.display());
+                write_stdout(&format!("{}: no changes\n", label.display()))?;
             }
             Ok(false)
         }

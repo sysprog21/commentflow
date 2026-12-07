@@ -209,6 +209,8 @@ enum FenceState {
         marker: char,
         run: usize,
     },
+    /// Inside an HTML "<pre>" block.
+    Pre,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,8 @@ pub(crate) fn classify_lines(
     let in_label_run = label_runs(lines, label_budget);
     let mut fence = FenceState::Closed;
     let mut doxy = DoxyState::Closed;
+    // Found once: looking ahead from every opener would be quadratic.
+    let last_pre_close = lines.iter().rposition(|l| l.body.contains("</pre>"));
 
     for (i, l) in lines.iter().enumerate() {
         let body = l.body.as_str();
@@ -296,6 +300,15 @@ pub(crate) fn classify_lines(
                 out[i] = LineKind::FenceContent;
                 continue;
             }
+            FenceState::Pre => {
+                if body.contains("</pre>") {
+                    out[i] = LineKind::FenceClose;
+                    fence = FenceState::Closed;
+                } else {
+                    out[i] = LineKind::FenceContent;
+                }
+                continue;
+            }
             FenceState::Closed => {}
         }
 
@@ -318,6 +331,14 @@ pub(crate) fn classify_lines(
         }
 
         let trimmed = body.trim_start();
+
+        // An HTML "<pre>" block is verbatim like a fence. Only with a closer in
+        // sight, so a stray mention does not freeze the rest of the comment.
+        if opens_pre(trimmed) && last_pre_close > Some(i) {
+            out[i] = LineKind::FenceOpen;
+            fence = FenceState::Pre;
+            continue;
+        }
 
         if let Some(stripped) = trimmed.strip_prefix(['@', '\\']) {
             let shape = doxy_tag(doxy_keyword(stripped));
@@ -468,6 +489,13 @@ fn is_art_adjacent_bookend(lines: &[StrippedLine], i: usize) -> bool {
     let above_art = i > 0 && line_is_art_only(&lines[i - 1].body);
     let below_art = i + 1 < lines.len() && line_is_art_only(&lines[i + 1].body);
     above_art || below_art
+}
+
+fn opens_pre(trimmed: &str) -> bool {
+    !trimmed.contains("</pre>")
+        && trimmed
+            .strip_prefix("<pre")
+            .is_some_and(|rest| rest.starts_with(['>', ' ']))
 }
 
 pub(crate) fn looks_like_email_or_path(stripped: &str) -> bool {
@@ -633,7 +661,17 @@ fn is_label_line(body: &str, budget: usize) -> bool {
         <= budget
 }
 
-fn is_list_item(body: &str) -> bool {
+/// A list marker standing alone: what "is_list_item" accepts once a space and
+/// text follow it.
+pub(crate) fn is_list_marker(word: &str) -> bool {
+    if matches!(word, "-" | "*" | "+") {
+        return true;
+    }
+    word.strip_suffix(['.', ')'])
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn is_list_item(body: &str) -> bool {
     let t = body.trim_start();
     if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
         return rest.starts_with([' ', '\t']);
@@ -674,6 +712,17 @@ mod tests {
             had_crlf: false,
         }];
         classify_lines(&lines, flavor, 80)[0]
+    }
+
+    #[test]
+    fn pre_block_needs_an_opener_with_a_closer_below() {
+        let frozen =
+            |bodies: &[&str]| kinds(bodies, DocFlavor::Rustdoc).contains(&LineKind::FenceContent);
+        assert!(frozen(&["<pre>", "a", "</pre>"]));
+        assert!(frozen(&["<pre class=\"x\">", "a", "</pre>"]));
+        assert!(!frozen(&["<pre>", "a"]));
+        assert!(!frozen(&["<pre>x</pre>", "a", "</pre>"]));
+        assert!(!frozen(&["</pre>", "<pre>", "a"]));
     }
 
     #[test]

@@ -2,8 +2,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::classify::{DocFlavor, Style};
 use crate::config::IndentConfig;
-use crate::linekind::{TagShape, doxy_keyword, doxy_tag, looks_like_email_or_path};
+use crate::linekind::{TagShape, doxy_keyword, doxy_tag, is_list_marker, looks_like_email_or_path};
 use crate::normalize::{LineKind, NormalizedDoc, Paragraph, ParagraphKind};
+use crate::parse::would_forge_directive;
 use crate::textline::{advance_col, bookend_match, is_kernel_doc_tag, split_at_return_boundary};
 
 const MIN_WRAP_WIDTH: usize = 20;
@@ -428,6 +429,13 @@ fn is_lone_kdoc_name(line: &str) -> bool {
     })
 }
 
+/// A word that changes meaning if it opens a continuation line: a tag, a tool
+/// directive, or a list marker. The next pass would read any of these as
+/// structure the source never had.
+fn may_not_open_line(word: &str) -> bool {
+    is_tag_start(word) || would_forge_directive(word) || is_list_marker(word)
+}
+
 /// Greedy line-packing of one paragraph. The first line goes out behind
 /// "prefix" with the full "effective" width; every continuation line is
 /// indented a further "hang" columns and wraps that much earlier.
@@ -537,8 +545,12 @@ fn wrap_segment_aligned(
         // its line reads as a bare rule on the next run and is deleted, so the
         // file settles only on the second one. Same trade as the tag rule
         // below: keep packing and overflow, because an over-long line is
-        // recoverable and a deleted one is not.
-        if bookend_match(&current).is_some() {
+        // recoverable and a deleted one is not. A list marker also stays with
+        // its text: "1." alone above a long URL is not a list item to the next
+        // pass, which folds it into the prose.
+        if bookend_match(&current).is_some()
+            || (on_first_line && last_word.is_none() && is_list_marker(&current))
+        {
             last_word = Some(current.len() + 1);
             current.push(' ');
             current.push_str(w);
@@ -547,7 +559,7 @@ fn wrap_segment_aligned(
         }
 
         let line_prefix = if on_first_line { prefix } else { cont_prefix };
-        if is_tag_start(w) {
+        if may_not_open_line(w) {
             // Keep the tag off the first column of a continuation line: the
             // next normalization pass would read it there as a kernel-doc
             // region and eat the tag word. Break one word earlier so the tag
@@ -562,7 +574,8 @@ fn wrap_segment_aligned(
             // to the overflow arm.
             match last_word {
                 Some(start)
-                    if !is_tag_start(&current[start..])
+                    if !may_not_open_line(&current[start..])
+                        && !(on_first_line && is_list_marker(&current[..start - 1]))
                         && bookend_match(&current[..start - 1]).is_none() =>
                 {
                     let last = current.split_off(start);
@@ -641,7 +654,7 @@ fn wrap_segment_aligned(
             // "is_tag_start" reads one word; "is_kernel_doc_tag" reads a line
             // start, so it also catches the spaced "@name : desc" form, whose
             // first word alone ("@name") is not a tag.
-            is_tag_start(seg.split_whitespace().next().unwrap_or("")) || is_kernel_doc_tag(seg)
+            may_not_open_line(seg.split_whitespace().next().unwrap_or("")) || is_kernel_doc_tag(seg)
         };
 
         // A split is usable when the text moved down may open a line and

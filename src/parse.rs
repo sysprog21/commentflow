@@ -6,7 +6,7 @@ use tree_sitter::{Node, Parser, Tree};
 use crate::signature::{collect_param_shifts, manpage_relocate_target};
 use crate::textline::{
     BookendKind, block_is_doc, bookend_match, fence_marker_run, is_art, is_assignment_line,
-    is_horizontal_rule, is_indented_code, is_table_row,
+    is_horizontal_rule, is_indented_code, is_table_row, long_slash_run,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,15 +284,7 @@ pub fn extract_comments_with(
 
         let root = tree.root_node();
         let param_shifts = collect_param_shifts(root, source, lang);
-        walk_collect(
-            root,
-            None,
-            false,
-            source,
-            lang,
-            &param_shifts,
-            &mut comments,
-        );
+        walk_collect(root, source, lang, &param_shifts, &mut comments);
     }
     comments.sort_by_key(|c| c.start_byte);
     let mut merged = merge_comment_groups(comments, source);
@@ -365,6 +357,8 @@ enum MarkerKind {
     SlashBang,
     Slash2,
     PlainBlock,
+    /// A run of four or more "/", tagged by length like "HashRun".
+    SlashRun(usize),
     /// Run length of leading "#" chars. Stored as "usize" so absurd inputs
     /// (256-hash, 65k-hash) never collide with smaller runs the way a
     /// fixed-width counter would saturate.
@@ -372,7 +366,9 @@ enum MarkerKind {
 }
 
 fn marker_kind(text: &str) -> Option<MarkerKind> {
-    if text.starts_with("///") {
+    if let Some(run) = long_slash_run(text) {
+        Some(MarkerKind::SlashRun(run))
+    } else if text.starts_with("///") {
         Some(MarkerKind::Slash3)
     } else if text.starts_with("//!") {
         Some(MarkerKind::SlashBang)
@@ -400,6 +396,11 @@ fn can_merge(prev: &Comment, next: &Comment, source: &str) -> bool {
         return false;
     }
     if prev.is_trailing || next.is_trailing {
+        return false;
+    }
+
+    // A drifted parameter comment moves on its own.
+    if prev.param_shift.is_some() || next.param_shift.is_some() {
         return false;
     }
     let prev_marker = marker_kind(&prev.text);
@@ -691,6 +692,19 @@ fn is_lint_directive(text: &str, lang: Language) -> bool {
         .is_some_and(|l| keywords.contains(&directive_keyword(l)))
 }
 
+/// Could "word" read as a tool directive if it opened a comment line? Wrapping
+/// must not manufacture one out of prose that merely names a tool: the analyzer
+/// would honor it. Not split by language, and not conditional on what follows:
+/// breaking one word early costs nothing, while an answer that changes with the
+/// neighboring words can change between passes.
+pub(crate) fn would_forge_directive(word: &str) -> bool {
+    word == "clang-format"
+        || is_cppcheck_suppress(word)
+        || [Language::Cpp, Language::Shell, Language::Rust]
+            .into_iter()
+            .any(|lang| is_lint_directive(word, lang))
+}
+
 /// A comment carrying machine syntax that a downstream analyzer reads back:
 /// clang-format, cppcheck, Frama-C/Splint, clang-tidy, Coverity, IWYU, Sonar,
 /// shellcheck, cbindgen. commentflow must never reflow, merge, relocate, or
@@ -908,74 +922,88 @@ fn make_comment(
     }
 }
 
-/// Collect every comment node under "node", in source order.
+/// Collect every comment node under "root", in source order.
 ///
 /// The two facts a comment needs about its position, its immediate parent and
-/// whether any ancestor is a macro-definition directive, are threaded down the
-/// recursion rather than looked up per comment. Tree-sitter nodes carry no
-/// parent pointer, so "Node::parent" re-descends from the root and scans the
-/// sibling list; asking once per comment made a long run of sibling comments
-/// quadratic (20k consecutive "//" lines took ten seconds, nearly all of it in
-/// "ts_node_parent"). The walk already knows both facts by construction.
+/// whether any ancestor is a macro-definition directive, are carried down the
+/// walk rather than looked up per comment. Tree-sitter nodes carry no parent
+/// pointer, so "Node::parent" re-descends from the root and scans the sibling
+/// list; asking once per comment made a long run of sibling comments quadratic
+/// (20k consecutive "//" lines took ten seconds, nearly all of it in
+/// "ts_node_parent").
+///
+/// An explicit stack, not recursion: tree depth follows the input, and a long
+/// "1+1+..." or "else if" chain overflowed the thread stack.
 fn walk_collect(
-    node: Node,
-    parent: Option<Node>,
-    in_macro_directive: bool,
+    root: Node,
     source: &str,
     lang: Language,
     param_shifts: &HashMap<usize, ParamShift>,
     out: &mut Vec<Comment>,
 ) {
-    if is_comment_node(node, lang) {
-        if !skips_preproc_directive(node, in_macro_directive, lang, source)
-            && !is_shell_shebang(node, source, lang)
-        {
-            let start_byte = node.start_byte();
-            let end_byte = node.end_byte();
+    let mut cursor = root.walk();
+    // One entry per ancestor of the cursor's node.
+    let mut ancestors: Vec<(Node, bool)> = Vec::new();
+    loop {
+        let node = cursor.node();
+        let (parent, in_macro_directive) = match ancestors.last() {
+            Some(&(parent, in_macro)) => (Some(parent), in_macro),
+            None => (None, false),
+        };
+        if is_comment_node(node, lang) {
+            if !skips_preproc_directive(node, in_macro_directive, lang, source)
+                && !is_shell_shebang(node, source, lang)
+            {
+                let start_byte = node.start_byte();
 
-            // The after-")" drifted comment satisfies
-            // "manpage_relocate_target"'s position test too. A "param_shift"
-            // comment is never manpage-hoisted ("plan" handles it first), so
-            // drop the redundant "relocate_before" rather than leave the
-            // comment dual-tagged. A passthrough directive never carries either
-            // target: "detect_param_drift" aborts the whole signature when a
-            // directive participates (the drift transform is atomic), and
-            // "manpage_relocate_target" can't match a directive.
-            let param_shift = param_shifts.get(&start_byte).copied();
-            let relocate_before = if param_shift.is_some() {
-                None
-            } else {
-                manpage_relocate_target(node, parent, source, lang)
-            };
-            out.push(make_comment(
-                source,
-                start_byte,
-                end_byte,
-                lang,
-                relocate_before,
-                param_shift,
-            ));
+                // The Rust grammar ends a doc comment node after its newline.
+                // Left in, consecutive "///" lines have no newline between them
+                // and never merge, so fences go unprotected.
+                let mut end_byte = node.end_byte();
+                if source[start_byte..end_byte].ends_with('\n') {
+                    end_byte -= 1;
+                }
+
+                // The after-")" drifted comment satisfies
+                // "manpage_relocate_target"'s position test too. A
+                // "param_shift" comment is never manpage-hoisted ("plan"
+                // handles it first), so drop the redundant "relocate_before"
+                // rather than leave the comment dual-tagged. A passthrough
+                // directive never carries either target: "detect_param_drift"
+                // aborts the whole signature when a directive participates (the
+                // drift transform is atomic), and "manpage_relocate_target"
+                // can't match a directive.
+                let param_shift = param_shifts.get(&start_byte).copied();
+                let relocate_before = if param_shift.is_some() {
+                    None
+                } else {
+                    manpage_relocate_target(node, parent, source, lang)
+                };
+                out.push(make_comment(
+                    source,
+                    start_byte,
+                    end_byte,
+                    lang,
+                    relocate_before,
+                    param_shift,
+                ));
+            }
+        } else if cursor.goto_first_child() {
+            // A conditional-compilation block wraps ordinary code, so it is
+            // transparent here; only a single-line directive ("#define",
+            // "#include") makes its children part of a directive.
+            let kind = node.kind();
+            let in_macro = in_macro_directive
+                || (kind.starts_with("preproc_") && !is_preproc_conditional_block(kind));
+            ancestors.push((node, in_macro));
+            continue;
         }
-        return;
-    }
-
-    // A conditional-compilation block wraps ordinary code, so it is transparent
-    // here; only a single-line directive ("#define", "#include") makes its
-    // children part of a directive.
-    let kind = node.kind();
-    let in_macro_directive =
-        in_macro_directive || (kind.starts_with("preproc_") && !is_preproc_conditional_block(kind));
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_collect(
-            child,
-            Some(node),
-            in_macro_directive,
-            source,
-            lang,
-            param_shifts,
-            out,
-        );
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+            ancestors.pop();
+        }
     }
 }
 
