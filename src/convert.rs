@@ -262,10 +262,11 @@ mod tests {
     }
 
     #[test]
-    fn doc_comments_untouched() {
+    fn doc_comments_stay_doc_comments() {
         let src = "/// doc line one of a run\n/// doc line two of a run\nfn f() {}\n";
         let out = run(src, Language::Rust);
-        assert_eq!(out, src, "/// runs must stay doc comments, got:\n{out}");
+        let want = "/// doc line one of a run doc line two of a run\nfn f() {}\n";
+        assert_eq!(out, want, "/// runs must stay doc comments, got:\n{out}");
     }
 
     #[test]

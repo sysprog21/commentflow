@@ -40,7 +40,9 @@ Tool directives stay intact. `// clang-format off`, `// NOLINT`,
 `cppcheck-suppress`, Frama-C ACSL `/*@ ... */`, `// IWYU pragma:`,
 `# shellcheck disable=`, `/// cbindgen:`, and similar directives are machine
 instructions, not prose. Reflowing one can move it away from the line it guards,
-so these comments pass through untouched. The one layout fix applied to a
+so these comments pass through untouched. For the same reason, wrapping prose
+that merely names one of these tools does not start a line with the name, where
+the tool would obey it. The one layout fix applied to a
 multi-line Frama-C ACSL block is moving a glued closing `*/` onto its own line,
 under the opener's `*`. Every token of the annotation survives; the only bytes
 that move with the closer are the horizontal spaces that sat in front of it,
@@ -69,7 +71,8 @@ one spacing rule:
 - Decorative bookends: `/* ---- name ---- */` collapses to its label. A run
   on only one side is treated as content and left alone.
 - Doxygen to kernel-doc: `\param name desc` becomes `@name : desc`;
-  `\return desc` becomes a blank-separated `Return desc`. C and C++ only.
+  `\return desc` becomes a blank-separated `Return desc`. C and C++ only, and
+  skipped when a list, table, or fence sits under a tag.
 - X11 manual pages: A `DESCRIPTION` / `RETURNS` block wedged between a
   signature and its `{` is cleaned and hoisted above the function.
 - Drifted parameter comments: `f(int a, /* the b */ int b) /* the c */`

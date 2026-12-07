@@ -25,15 +25,11 @@ pub fn make_replacement(c: &Comment, rewritten: String, source: &str) -> Option<
         return None;
     }
     let mut text = rewritten;
-    if original.ends_with("\r\n") && !text.ends_with("\r\n") {
-        text.push_str("\r\n");
-    } else if original.ends_with('\n') && !text.ends_with('\n') {
-        text.push('\n');
-    } else if original.ends_with('\r') && !text.ends_with('\r') {
-        // tree-sitter-bash captures the trailing "\r" of a CRLF comment inside
-        // the node (C's "//"/block nodes do not). Re-append it so the span's
-        // "\r" plus the out-of-span "\n" still form a CRLF separator, rather
-        // than collapsing to a lone LF.
+    if original.ends_with('\r') && !text.ends_with('\r') {
+        // Some line-comment nodes (shell, C++ "//", Rust docs) hold the "\r" of
+        // a CRLF ending, though never the "\n". Re-append it so the span's "\r"
+        // plus the out-of-span "\n" still form a CRLF separator, rather than
+        // collapsing to a lone LF.
         text.push('\r');
     }
     if text == original {

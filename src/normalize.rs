@@ -1,10 +1,10 @@
 use crate::classify::{DocFlavor, Kind, Style};
 pub use crate::linekind::LineKind;
-use crate::linekind::{StrippedLine, classify_lines, doxy_tag};
+use crate::linekind::{StrippedLine, classify_lines, doxy_tag, is_list_item};
 use crate::parse::{Comment, Language};
 use crate::textline::{
-    BookendKind, FAST_PATH_TAB_WIDTH, advance_col, block_is_doc, bookend_match, line_is_art_only,
-    one_sided_banner, split_at_return_boundary,
+    BookendKind, FAST_PATH_TAB_WIDTH, advance_col, block_is_doc, bookend_match, fence_marker_run,
+    is_table_row, line_is_art_only, one_sided_banner, slash_marker, split_at_return_boundary,
 };
 
 #[derive(Debug, Clone)]
@@ -98,6 +98,21 @@ pub fn normalize(
             .fold(0usize, |col, c| advance_col(col, c, FAST_PATH_TAB_WIDTH)),
     );
     let kinds = classify_lines(&stripped, kind.flavor, label_budget);
+
+    // A one-line block whose body must go out verbatim has nothing to reflow,
+    // and reshaping the opener around it leaves "*/" glued to the raw line and
+    // drops the indentation on the following run.
+    if matches!(kind.style, Style::Block | Style::DocBlock)
+        && matches!(kinds[..], [k] if k.is_preformatted() && !k.emits_canonically())
+    {
+        return None;
+    }
+
+    // Rustdoc is markdown, where a line ending in two spaces or "\\" is a hard
+    // break. Joining it to the next line would drop the break.
+    if kind.flavor == DocFlavor::Rustdoc && has_hard_break(&raw_lines, &stripped, &kinds) {
+        return None;
+    }
     let lines: Vec<Line> = stripped
         .into_iter()
         .zip(raw_lines)
@@ -189,6 +204,15 @@ pub fn normalize(
     })
 }
 
+fn has_hard_break(raw: &[RawLine], stripped: &[StrippedLine], kinds: &[LineKind]) -> bool {
+    (1..raw.len()).any(|i| {
+        let line = raw[i - 1].body.trim_end_matches('\r');
+        matches!(kinds[i - 1], LineKind::Prose | LineKind::ListItem)
+            && !stripped[i].body.is_empty()
+            && (line.ends_with("  ") || line.ends_with('\\'))
+    })
+}
+
 /// Trailing block comments pass through reflow untouched (see the policy in
 /// "normalize"), but a multi-line one whose closing "*/" is glued to the last
 /// content line still reads badly, and clang-format won't move it. This is the
@@ -252,12 +276,8 @@ pub(crate) fn split_trailing_block_closer(
 }
 
 fn source_line_marker(text: &str) -> Option<String> {
-    if text.starts_with("///") {
-        Some("///".to_string())
-    } else if text.starts_with("//!") {
-        Some("//!".to_string())
-    } else if text.starts_with("//") {
-        Some("//".to_string())
+    if let Some(marker) = slash_marker(text) {
+        Some(marker.to_string())
     } else if text.starts_with("#!") {
         // File-leading shebangs are filtered at extraction, so anything
         // reaching here is a mid-file "#!", a regular comment per kernel
@@ -352,8 +372,17 @@ struct RawLine {
 
 fn strip_prefixes(raw: &[RawLine], style: Style) -> Vec<StrippedLine> {
     let mut out = Vec::with_capacity(raw.len());
+    let starred = raw
+        .first()
+        .is_some_and(|r| r.body.trim_start().starts_with("/**"));
     for (i, r) in raw.iter().enumerate() {
-        let (prefix, body) = strip_one_line(&r.body, style, i == 0, i == raw.len() - 1);
+        let (prefix, mut body) =
+            strip_one_line(&r.body, style, i == 0, i == raw.len() - 1, starred);
+
+        // Trailing blanks are never content (preformatted lines replay "raw"),
+        // and "1. " would read as a list item that "1." on the next pass is
+        // not.
+        body.truncate(body.trim_end().len());
         out.push(StrippedLine {
             prefix,
             body,
@@ -366,7 +395,13 @@ fn strip_prefixes(raw: &[RawLine], style: Style) -> Vec<StrippedLine> {
 /// Split a comment source line into (emitted prefix, body content). The four
 /// cases below are independent: which marker family applies is decided once by
 /// style, then opener, closer, and continuation are each matched in isolation.
-fn strip_one_line(line: &str, style: Style, first: bool, last: bool) -> (String, String) {
+fn strip_one_line(
+    line: &str,
+    style: Style,
+    first: bool,
+    last: bool,
+    starred: bool,
+) -> (String, String) {
     let trimmed_left = line.trim_start_matches([' ', '\t']);
     let leading_ws = &line[..line.len() - trimmed_left.len()];
     match style {
@@ -388,7 +423,7 @@ fn strip_one_line(line: &str, style: Style, first: bool, last: bool) -> (String,
             if first && let Some(hit) = strip_block_opener(leading_ws, trimmed_left, style, last) {
                 return hit;
             }
-            if last && let Some(hit) = strip_block_closer(leading_ws, trimmed_left) {
+            if last && let Some(hit) = strip_block_closer(leading_ws, trimmed_left, starred) {
                 return hit;
             }
             strip_block_continuation(leading_ws, trimmed_left)
@@ -402,14 +437,13 @@ fn marker_body(rest: &str) -> String {
 }
 
 fn strip_line_marker(line: &str, leading_ws: &str, trimmed_left: &str) -> (String, String) {
-    // Longer prefixes first so "///" wins over "//". Slash markers are a closed
-    // set; hash markers come in arbitrary-length runs ("#", "##", "###", ...)
-    // and shell convention uses the run length as a visual heading level, so
-    // preserve it verbatim instead of collapsing "## foo" to "# # foo".
-    for marker in ["///", "//!", "//"] {
-        if let Some(rest) = trimmed_left.strip_prefix(marker) {
-            return (format!("{leading_ws}{marker} "), marker_body(rest));
-        }
+    // Slash markers are a closed set apart from long runs; hash markers come in
+    // arbitrary-length runs ("#", "##", "###", ...) and shell convention uses
+    // the run length as a visual heading level, so preserve it verbatim instead
+    // of collapsing "## foo" to "# # foo".
+    if let Some(marker) = slash_marker(trimmed_left) {
+        let rest = &trimmed_left[marker.len()..];
+        return (format!("{leading_ws}{marker} "), marker_body(rest));
     }
 
     // Mid-file "#!" is a regular shell comment per kernel exec(2) semantics:
@@ -497,20 +531,34 @@ fn strip_block_opener(
     None
 }
 
-fn strip_block_closer(leading_ws: &str, trimmed_left: &str) -> Option<(String, String)> {
-    for marker in ["**/", "*/"] {
-        if let Some(rest_before) = trimmed_left.strip_suffix(marker) {
-            let body = rest_before.trim_start_matches([' ', '*']).to_string();
+/// The comment's last source line. "starred" says the opener was "/**", which
+/// makes a "**/" closer its decorative twin; under a plain "/*" the extra star
+/// is content ("char **/").
+fn strip_block_closer(
+    leading_ws: &str,
+    trimmed_left: &str,
+    starred: bool,
+) -> Option<(String, String)> {
+    let before = trimmed_left.strip_suffix("*/")?;
 
-            // A bare closer keeps its own line; content before the closer is
-            // re-emitted as an ordinary continuation line.
-            if body.is_empty() && marker == "*/" {
-                return Some((format!("{leading_ws} */"), String::new()));
-            }
-            return Some((format!("{leading_ws} * "), body));
-        }
+    // A bare closer keeps its own line.
+    if before.trim().is_empty() {
+        return Some((format!("{leading_ws} */"), String::new()));
     }
-    None
+    let before = match before.strip_suffix('*') {
+        Some(rest) if starred || rest.chars().all(|c| c == '*') => rest,
+        _ => before,
+    };
+
+    // Content before the closer is re-emitted as an ordinary continuation line.
+    // Only a real continuation marker comes off, so "*ptr" keeps its star.
+    let before = before.trim_end();
+    let body = if before.chars().all(|c| c == '*') {
+        String::new()
+    } else {
+        strip_block_continuation(leading_ws, before).1
+    };
+    Some((format!("{leading_ws} * "), body))
 }
 
 fn strip_block_continuation(leading_ws: &str, trimmed_left: &str) -> (String, String) {
@@ -626,12 +674,8 @@ fn strip_decorative_bookends(lines: &mut [StrippedLine], kind: &Kind) {
 /// unchanged.
 fn single_line_has_strippable_bookend(text: &str, kind: &Kind) -> bool {
     let trimmed = text.trim_start_matches([' ', '\t']);
-    let body: &str = if let Some(rest) = trimmed.strip_prefix("///") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("//!") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("//") {
-        rest
+    let body: &str = if let Some(marker) = slash_marker(trimmed) {
+        &trimmed[marker.len()..]
     } else if trimmed.starts_with("#!") {
         return false;
     } else if trimmed.starts_with('#') {
@@ -872,6 +916,13 @@ fn convert_kernel_doc(lines: Vec<Line>, lang: Language) -> Vec<Line> {
         return lines;
     };
 
+    // The conversion joins each entry's words into one line, which would
+    // flatten a list, table, or fence under a tag. An indented line is allowed
+    // when it is only a tag's continuation.
+    if lines[first..].iter().any(holds_layout) {
+        return lines;
+    }
+
     // A whitespace-delimited tag token we don't convert, ANYWHERE in the
     // comment (head included), aborts the conversion. Scanning the whole
     // comment, not just the tag region, keeps a "@brief"/"@note" in the leading
@@ -1007,6 +1058,21 @@ fn convert_kernel_doc(lines: Vec<Line>, lang: Language) -> Vec<Line> {
         }
     }
     out
+}
+
+fn holds_layout(line: &Line) -> bool {
+    match line.kind {
+        LineKind::Blank | LineKind::Prose | LineKind::DoxygenTag => false,
+        LineKind::IndentedCode => {
+            let t = line.text.trim_start();
+            // A statement or brace at the end reads as a code sample.
+            is_list_item(t)
+                || is_table_row(t)
+                || fence_marker_run(t).is_some_and(|(_, run)| run >= 3)
+                || t.ends_with([';', '{', '}'])
+        }
+        _ => true,
+    }
 }
 
 /// Convert an X11 manual-page comment body (uppercase "DESCRIPTION" /
@@ -1163,7 +1229,10 @@ fn group_paragraphs(lines: &[Line]) -> Vec<Paragraph> {
                 blank_pending = true;
                 i += 1;
             }
-            LineKind::AtxHeader => {
+
+            // A setext underline is a line of its own too: text packed onto it
+            // turns the heading back into prose.
+            LineKind::AtxHeader | LineKind::SetextUnderline => {
                 paragraphs.push(Paragraph {
                     kind: ParagraphKind::AtxHeader,
                     line_indices: vec![i],
@@ -1184,6 +1253,7 @@ fn group_paragraphs(lines: &[Line]) -> Vec<Paragraph> {
                 });
                 blank_pending = false;
             }
+
             // Everything "is_preformatted" answered no to, which the guard
             // above has already taken the yes-cases from. A catch-all rather
             // than a list, so a new variant lands where its own answer says it
@@ -1253,6 +1323,7 @@ mod tests {
         assert_eq!(split_trailing_block_closer("/* foo */", None), None);
         // Empty last line (bare closer with only a marker) stays put.
         assert_eq!(split_trailing_block_closer("/* foo\n     * */", None), None);
+
         // Whitespace between the last clause and the closer goes with the
         // closer rather than being left to trail the line.
         assert_eq!(
@@ -1260,6 +1331,7 @@ mod tests {
                 .as_deref(),
             Some("/*@ requires x;\n    assigns y;\n */")
         );
+
         // Whitespace inside the body is never reached: a string literal that
         // ends in spaces keeps them.
         assert_eq!(

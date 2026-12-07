@@ -48,7 +48,9 @@ pub fn classify(text: &str, lang: Language) -> Kind {
 /// and, in "plan", to check that the rewritten text still spells out the same
 /// style before it is allowed to replace anything.
 pub(crate) fn classify_style(text: &str) -> Style {
-    if text.starts_with("///") || text.starts_with("//!") {
+    if crate::textline::long_slash_run(text).is_some() {
+        Style::Line
+    } else if text.starts_with("///") || text.starts_with("//!") {
         Style::DocLine
     } else if text.starts_with("//") {
         Style::Line
