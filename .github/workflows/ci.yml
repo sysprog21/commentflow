@@ -9,8 +9,14 @@ on:
   schedule:
     - cron: '17 4 * * 1'
 
+# Read-only unless a job says otherwise; "release" is the one that does.
+permissions:
+  contents: read
+
 # Runner images are pinned to a release rather than "-latest", so an image
 # rollover is a deliberate bump in this file instead of a surprise on a Monday.
+# Actions are pinned to commit SHAs for the same reason, and because a tag can be
+# repointed. That makes "toolchain" an explicit input: a SHA no longer names one.
 jobs:
   # Windows is in this matrix because the "build" job below ships a Windows
   # binary, and a released artifact whose test suite has never run on the target
@@ -27,11 +33,14 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # fmt, clippy -D warnings, and the test suite. Same script a contributor
       # runs locally, so CI cannot drift from "make indent" plus "cargo test".
       # "shell: bash" picks Git Bash on the Windows runner, whose default is
@@ -45,17 +54,25 @@ jobs:
   msrv:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.88"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo check --all-targets
 
   audit:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install cargo-audit --locked
       - run: cargo audit --deny warnings
 
@@ -94,9 +111,13 @@ jobs:
       CFLAGS: -fsanitize=address
       RUSTFLAGS: -Zsanitizer=address
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # "-Zsanitizer" is still unstable, hence the nightly toolchain above. No
       # "+nightly" here: the action already made it the default, and naming it
       # twice means a later pin to a dated nightly silently disagrees with it.
@@ -165,9 +186,13 @@ jobs:
       # and keep going so one finding does not hide the rest.
       UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=0
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Findings go to stderr and do not fail the process, so the run is teed
       # and inspected below. Without that a "runtime error:" line scrolls past
       # in a green log and nobody ever reads it.
@@ -219,11 +244,14 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
@@ -237,7 +265,7 @@ jobs:
           tar czf commentflow-${{ matrix.target }}.tar.gz \
             -C target/${{ matrix.target }}/release \
             commentflow${{ runner.os == 'Windows' && '.exe' || '' }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: commentflow-${{ matrix.target }}
           path: commentflow-${{ matrix.target }}.tar.gz
@@ -270,7 +298,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           # Without a pattern this collects every artifact in the run, so any
           # artifact added to another job later would silently ship as a release
