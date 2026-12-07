@@ -188,34 +188,23 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let target: PathBuf = fs::canonicalize(path)
         .with_context(|| format!("canonicalize write target: {}", path.display()))?;
     let parent = target.parent().unwrap_or(Path::new("."));
-    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let original = fs::metadata(&target)
+        .with_context(|| format!("stat write target: {}", target.display()))?;
+    refuse_unrewritable(&original)?;
 
-    // Unique temp name: pid + monotonic counter + nanos. Avoids the race where
-    // two concurrent runs on the same file truncate each other's temp file.
-    let pid = process::id();
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let tmp_name = format!(".{file_name}.commentflow.{pid}.{seq}.{nanos}.tmp");
-    let tmp_path = parent.join(tmp_name);
-
-    // Preserve original file permissions across the rename.
-    let original_perms = fs::metadata(&target).ok().map(|m| m.permissions());
-
+    let tmp_path = parent.join(temp_name(&target));
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
 
-        // Ask for the original mode at CREATE time, not after the write. The
-        // temp file holds a full copy of the source, so a 0600 file whose copy
-        // is born 0644 is readable by anyone with the directory for as long as
-        // the write takes. umask can only clear bits, so the file is never born
-        // more permissive than the original; the exact bits are restored below.
+        // Born owner-only. The temp file holds a full copy of the source, and
+        // until ownership and the ACL have been carried over, any group or
+        // other bit could apply to the wrong people. The exact mode is set once
+        // those are in place.
         #[cfg(unix)]
-        if let Some(p) = &original_perms {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            opts.mode(p.mode() & 0o7777);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
         let mut f = opts
             .open(&tmp_path)
@@ -224,22 +213,13 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
         // From here on the temp file exists, so every failure path has to
         // remove it. Leaking ".foo.h.commentflow.1234.0.567.tmp" into the
         // user's source tree on a full disk is not an acceptable way to fail.
-        if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        let filled = fill_temp(&mut f, &tmp_path, content, &target, &original);
+        if let Err(e) = filled {
             let _ = fs::remove_file(&tmp_path);
-            return Err(e).with_context(|| format!("write temp file: {}", tmp_path.display()));
+            return Err(e);
         }
     }
 
-    // Restore the exact bits: umask may have cleared some at create time. Best
-    // effort on purpose. The create-time mode above means the temp file can
-    // only ever be LESS permissive than the original (umask clears bits, it
-    // never sets them), so a failure here leaks nothing; it only leaves a bit
-    // that umask narrowed. Filesystems that reject chmod outright (exFAT,
-    // FAT32, some SMB mounts) are common enough that failing the whole rewrite
-    // over a narrower mode would be the worse outcome.
-    if let Some(p) = original_perms {
-        let _ = fs::set_permissions(&tmp_path, p);
-    }
     if let Err(e) = fs::rename(&tmp_path, &target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e).with_context(|| format!("rename onto: {}", target.display()));
@@ -247,6 +227,182 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
     // Fsync the parent directory so the rename survives a crash.
     if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Write the content, carry the original's metadata over, and sync.
+fn fill_temp(
+    f: &mut fs::File,
+    tmp_path: &Path,
+    content: &str,
+    target: &Path,
+    original: &fs::Metadata,
+) -> Result<()> {
+    f.write_all(content.as_bytes())
+        .with_context(|| format!("write temp file: {}", tmp_path.display()))?;
+    carry_metadata(target, original, f)?;
+    f.sync_all()
+        .with_context(|| format!("sync temp file: {}", tmp_path.display()))
+}
+
+/// The cases where replacing the file by rename would do something other than
+/// "edit this file", checked before anything is created.
+fn refuse_unrewritable(original: &fs::Metadata) -> Result<()> {
+    // A rename needs only a writable directory, so without this the write bits
+    // on the file would protect nothing.
+    if original.permissions().readonly() {
+        bail!("refusing to rewrite a read-only file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if original.nlink() > 1 {
+            bail!(
+                "refusing to rewrite a file with {} hard links: the rewrite would detach it from the others",
+                original.nlink()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Unique temp name: pid + monotonic counter + nanos. Avoids the race where two
+/// concurrent runs on the same file truncate each other's temp file. The source
+/// name is only there to identify a stray, so it is cut short: using it whole
+/// would push a long name past NAME_MAX.
+fn temp_name(target: &Path) -> String {
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let mut end = file_name.len().min(64);
+    while !file_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = &file_name[..end];
+    let pid = process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(".{stem}.commentflow.{pid}.{seq}.{nanos}.tmp")
+}
+
+/// Give the temp file the original's ownership, extended attributes, and mode.
+/// An error means the replacement would not be guarded the way the original is,
+/// so the caller must not rename it into place.
+fn carry_metadata(target: &Path, original: &fs::Metadata, tmp: &fs::File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let source = fs::File::open(target)
+            .with_context(|| format!("open for metadata: {}", target.display()))?;
+        carry_ownership(target, original, &source, tmp)?;
+        carry_xattrs(&source, tmp)?;
+    }
+    #[cfg(not(unix))]
+    let _ = target;
+
+    // Mode goes last: write and chown clear setuid/setgid, and setting an ACL
+    // rewrites the group bits. Judged by the result, not by what chmod says:
+    // some filesystems (exFAT, FAT32, SMB mounts) reject it while the mode
+    // already matches, and success can still drop a bit.
+    let chmod = tmp.set_permissions(original.permissions());
+    if tmp.metadata().context("stat temp file")?.permissions() != original.permissions() {
+        chmod.context("cannot preserve the file's mode")?;
+        bail!("cannot preserve the file's mode");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const ACCESS_ACL: &str = "system.posix_acl_access";
+
+/// An unprivileged process cannot always give a file away. That is tolerable
+/// only where keeping our own ids grants nobody anything new.
+#[cfg(unix)]
+fn carry_ownership(
+    target: &Path,
+    original: &fs::Metadata,
+    source: &fs::File,
+    tmp: &fs::File,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, fchown};
+
+    let created = tmp.metadata().context("stat temp file")?;
+    let mode = original.mode();
+    if created.gid() != original.gid()
+        && let Err(e) = fchown(tmp, None, Some(original.gid()))
+    {
+        // The group bits, setgid, and an ACL's owning-group entry would all
+        // pass to a different group.
+        let harmless = mode & 0o2000 == 0
+            && (mode >> 3) & 7 == mode & 7
+            && read_xattr(source, ACCESS_ACL)?.is_none();
+        if !harmless {
+            return Err(e).context("cannot preserve the file's group");
+        }
+    }
+    if created.uid() != original.uid()
+        && let Err(e) = fchown(tmp, Some(original.uid()), None)
+    {
+        // We become the owner. Acceptable for a file we could have edited in
+        // place anyway (a shared group-writable tree), and for no other.
+        let harmless =
+            mode & 0o4000 == 0 && fs::OpenOptions::new().write(true).open(target).is_ok();
+        if !harmless {
+            return Err(e).context("cannot preserve the file's owner");
+        }
+    }
+    Ok(())
+}
+
+/// "None" both for an absent attribute and for a filesystem without any.
+#[cfg(unix)]
+fn read_xattr(file: &fs::File, name: &str) -> Result<Option<Vec<u8>>> {
+    use xattr::FileExt;
+    match file.get_xattr(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        other => other.with_context(|| format!("read extended attribute {name}")),
+    }
+}
+
+#[cfg(unix)]
+fn carry_xattrs(source: &fs::File, tmp: &fs::File) -> Result<()> {
+    use xattr::FileExt;
+
+    let names: Vec<_> = match source.list_xattr() {
+        Ok(names) => names.collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+        Err(e) => return Err(e).context("list extended attributes"),
+    };
+
+    // A default ACL on the directory gives the temp file entries the original
+    // never had, and the chmod that follows would unmask them.
+    if !names.iter().any(|n| n == ACCESS_ACL) && read_xattr(tmp, ACCESS_ACL)?.is_some() {
+        tmp.remove_xattr(ACCESS_ACL)
+            .context("cannot remove the inherited ACL")?;
+    }
+
+    for name in &names {
+        // Integrity signatures describe the old content; the kernel owns them.
+        if name == "security.ima" || name == "security.evm" {
+            continue;
+        }
+        let copied = source.get_xattr(name).and_then(|value| match value {
+            // Skip an identical value: a security label the kernel already
+            // assigned may not be settable again.
+            Some(v) if tmp.get_xattr(name).ok().flatten().as_ref() != Some(&v) => {
+                tmp.set_xattr(name, &v)
+            }
+            _ => Ok(()),
+        });
+
+        // "system." and "security." carry access control and must survive. The
+        // rest is annotation, some of it (macOS "com.apple.*") not ours to set.
+        let shown = name.to_string_lossy();
+        if (shown.starts_with("system.") || shown.starts_with("security."))
+            && let Err(e) = copied
+        {
+            return Err(e).with_context(|| format!("cannot preserve extended attribute {shown}"));
+        }
     }
     Ok(())
 }

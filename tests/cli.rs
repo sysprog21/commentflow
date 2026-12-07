@@ -595,3 +595,467 @@ fn extension_list_is_consistent_across_code_help_and_readme() {
         "README does not match SUPPORTED_EXTENSIONS"
     );
 }
+
+/// A run that must finish: the regressions it guards are reads that block.
+#[cfg(unix)]
+fn run_bounded(args: &[&str]) -> (Option<i32>, String) {
+    let mut child = Command::new(bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("commentflow {args:?} hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[cfg(unix)]
+fn mkfifo(path: &std::path::Path) {
+    let status = Command::new("mkfifo").arg(path).status().expect("mkfifo");
+    assert!(status.success());
+}
+
+/// A file the forced limit of 40 would rewrite.
+fn wrappable(path: &std::path::Path) -> String {
+    let src = format!("// {LONG}\nint x = 0;\n");
+    std::fs::write(path, &src).unwrap();
+    src
+}
+
+fn rewrite_at_40(path: &std::path::Path) -> (Option<i32>, String) {
+    let (code, _, stderr) = run(&["--column-limit", "40", path.to_str().unwrap()], b"");
+    (code, stderr)
+}
+
+fn entry_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_linked_file_is_refused() {
+    let dir = fresh_tmp("hardlink");
+    let file = dir.join("a.c");
+    let src = wrappable(&file);
+    std::fs::hard_link(&file, dir.join("b.c")).unwrap();
+
+    let (code, stderr) = rewrite_at_40(&file);
+    assert_eq!(code, Some(2), "stderr={stderr}");
+    assert!(stderr.contains("hard links"), "stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+    assert_eq!(entry_count(&dir), 2, "no temp file may remain");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_only_file_is_refused() {
+    let dir = fresh_tmp("readonly");
+    let file = dir.join("a.c");
+    let src = wrappable(&file);
+    let writable = std::fs::metadata(&file).unwrap().permissions();
+    let mut frozen = writable.clone();
+    frozen.set_readonly(true);
+    std::fs::set_permissions(&file, frozen).unwrap();
+
+    let (code, stderr) = rewrite_at_40(&file);
+    assert_eq!(code, Some(2), "stderr={stderr}");
+    assert!(stderr.contains("read-only"), "stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+    assert_eq!(entry_count(&dir), 1);
+    std::fs::set_permissions(&file, writable).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rewrite_preserves_supplementary_group() {
+    use std::os::unix::fs::{MetadataExt, fchown};
+
+    let dir = fresh_tmp("group");
+    let file = dir.join("a.c");
+    wrappable(&file);
+    let own = std::fs::metadata(&file).unwrap().gid();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let handle = std::fs::File::open(&file).unwrap();
+    let other = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Groups:"))
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .filter_map(|g| g.parse::<u32>().ok())
+        .find(|&g| g != own && fchown(&handle, None, Some(g)).is_ok());
+    let Some(group) = other else {
+        eprintln!("skip: no supplementary group to hand the file to");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+
+    let (code, stderr) = rewrite_at_40(&file);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert_eq!(std::fs::metadata(&file).unwrap().gid(), group);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The kernel's on-disk ACL: u::rw-, u:12345:r--, g::r--, m::r--, o::---.
+#[cfg(target_os = "linux")]
+fn sample_acl() -> Vec<u8> {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [
+        (0x01u16, 6u16, u32::MAX),
+        (0x02, 4, 12345),
+        (0x04, 4, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    acl
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rewrite_preserves_xattrs_and_acl() {
+    let dir = fresh_tmp("xattr");
+    let file = dir.join("a.c");
+    let src = wrappable(&file);
+    if xattr::set(&file, "user.note", b"keep me").is_err()
+        || xattr::set(&file, "system.posix_acl_access", &sample_acl()).is_err()
+    {
+        eprintln!("skip: filesystem without xattr or ACL support");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let (code, stderr) = rewrite_at_40(&file);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert_ne!(std::fs::read_to_string(&file).unwrap(), src);
+    assert_eq!(
+        xattr::get(&file, "user.note").unwrap().as_deref(),
+        Some(&b"keep me"[..])
+    );
+    assert_eq!(
+        xattr::get(&file, "system.posix_acl_access").unwrap(),
+        Some(sample_acl())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rewrite_does_not_pick_up_the_directory_default_acl() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fresh_tmp("default-acl");
+    let file = dir.join("a.c");
+    wrappable(&file);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    if xattr::set(&dir, "system.posix_acl_default", &sample_acl()).is_err() {
+        eprintln!("skip: filesystem without ACL support");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let (code, stderr) = rewrite_at_40(&file);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert_eq!(
+        xattr::get(&file, "system.posix_acl_access").unwrap(),
+        None,
+        "the named user of the default ACL must not gain access"
+    );
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn long_file_name_is_rewritten() {
+    let dir = fresh_tmp("longname");
+    let file = dir.join(format!("{}.c", "n".repeat(250)));
+    if std::fs::write(&file, "").is_err() {
+        eprintln!("skip: path too long for this platform");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let src = wrappable(&file);
+    let (code, stderr) = rewrite_at_40(&file);
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert_ne!(std::fs::read_to_string(&file).unwrap(), src);
+    assert_eq!(entry_count(&dir), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn style_file_spellings_and_encodings() {
+    let cases: [(&str, &[u8]); 3] = [
+        ("_clang-format", b"ColumnLimit: 40\n"),
+        (".clang-format", b"\xef\xbb\xbfColumnLimit: 40\n"),
+        (".clang-format", b"# caf\xe9\nColumnLimit: 40\n"),
+    ];
+    for (name, bytes) in cases {
+        let dir = fresh_tmp("style");
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let file = dir.join("a.c");
+        wrappable(&file);
+        let (code, _, stderr) = run(&["--check", file.to_str().unwrap()], b"");
+        assert_eq!(code, Some(1), "{name} {bytes:?}: stderr={stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn unusable_style_file_is_an_error() {
+    let oversized = fresh_tmp("style-big");
+    std::fs::write(oversized.join(".clang-format"), vec![b'#'; (1 << 20) + 1]).unwrap();
+    let directory = fresh_tmp("style-dir");
+    std::fs::create_dir(directory.join(".clang-format")).unwrap();
+
+    for dir in [oversized, directory] {
+        let file = dir.join("a.c");
+        let src = wrappable(&file);
+        let (code, _, stderr) = run(&[file.to_str().unwrap()], b"");
+        assert_eq!(code, Some(2), "stderr={stderr}");
+        assert!(stderr.contains(".clang-format"), "stderr={stderr}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_style_symlink_is_an_error() {
+    let dir = fresh_tmp("style-dangling");
+    std::os::unix::fs::symlink("nowhere", dir.join(".clang-format")).unwrap();
+    let file = dir.join("a.c");
+    let src = wrappable(&file);
+    let (code, _, stderr) = run(&[file.to_str().unwrap()], b"");
+    assert_eq!(code, Some(2), "stderr={stderr}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), src);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn special_files_are_rejected_without_blocking() {
+    // As the style file.
+    for device in [false, true] {
+        let dir = fresh_tmp("style-special");
+        let style = dir.join(".clang-format");
+        if device {
+            std::os::unix::fs::symlink("/dev/zero", &style).unwrap();
+        } else {
+            mkfifo(&style);
+        }
+        let file = dir.join("a.c");
+        wrappable(&file);
+        let (code, stderr) = run_bounded(&[file.to_str().unwrap()]);
+        assert_eq!(code, Some(2), "stderr={stderr}");
+        assert!(stderr.contains("regular file"), "stderr={stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // As the input, with and without an extension: the latter is sniffed.
+    let dir = fresh_tmp("input-fifo");
+    for name in ["pipe.c", "pipe"] {
+        let fifo = dir.join(name);
+        mkfifo(&fifo);
+        let (code, stderr) = run_bounded(&[fifo.to_str().unwrap()]);
+        assert_eq!(code, Some(2), "stderr={stderr}");
+        assert!(stderr.contains("regular file"), "stderr={stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Argument sets that each end in a write to stdout.
+fn stdout_writers(file: &str) -> [Vec<&str>; 4] {
+    [
+        vec!["--help"],
+        vec!["--diff", "--column-limit", "40", file],
+        vec!["--dry-run", "--column-limit", "40", file],
+        vec!["--column-limit", "40", "--lang", "c", "-"],
+    ]
+}
+
+fn run_into(args: &[&str], stdout: Stdio) -> (Option<i32>, String) {
+    let mut child = Command::new(bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    // Unterminated, so it sits in the line buffer until flushed.
+    let _ = child.stdin.take().unwrap().write_all(b"int x;");
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn closed_stdout_pipe_is_success() {
+    let dir = fresh_tmp("epipe");
+    let file = dir.join("a.c");
+    wrappable(&file);
+    for args in stdout_writers(file.to_str().unwrap()) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (code, stderr) = run_into(&args, writer.into());
+        assert_eq!(code, Some(0), "{args:?}: stderr={stderr}");
+        assert!(!stderr.contains("panic"), "{args:?}: stderr={stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_stdout_is_reported() {
+    let dir = fresh_tmp("devfull");
+    let file = dir.join("a.c");
+    wrappable(&file);
+    for args in stdout_writers(file.to_str().unwrap()) {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let (code, stderr) = run_into(&args, full.into());
+        assert_eq!(code, Some(2), "{args:?}: stderr={stderr}");
+        assert!(!stderr.contains("panic"), "{args:?}: stderr={stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_marks_a_missing_final_newline() {
+    let dir = fresh_tmp("diff-eof");
+    let file = dir.join("a.c");
+    let src = format!("int x;\n// {LONG}");
+    std::fs::write(&file, &src).unwrap();
+    let path = file.to_str().unwrap();
+
+    let (code, diff, stderr) = run(&["--diff", "--column-limit", "40", path], b"");
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(diff.starts_with(&format!("--- {path}\n+++ {path}\n@@ -1,2 +1,")));
+    assert_eq!(
+        diff.matches("\n\\ No newline at end of file\n").count(),
+        2,
+        "both sides end without a newline:\n{diff}"
+    );
+
+    // "patch" is the consumer that matters; not every platform ships it.
+    if cfg!(target_os = "linux") {
+        let (_, expected, _) = run(
+            &["-", "--lang", "c", "--column-limit", "40"],
+            src.as_bytes(),
+        );
+        let patch_file = dir.join("a.diff");
+        std::fs::write(&patch_file, &diff).unwrap();
+        let patched = dir.join("patched.c");
+        let status = Command::new("patch")
+            .arg("-s")
+            .arg("-o")
+            .arg(&patched)
+            .arg(&file)
+            .arg(&patch_file)
+            .status();
+        if let Ok(status) = status {
+            assert!(status.success(), "patch rejected:\n{diff}");
+            assert_eq!(std::fs::read_to_string(&patched).unwrap(), expected);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn files_from_skips_symlinks_that_leave_the_current_directory() {
+    use std::os::unix::fs::symlink;
+
+    let dir = fresh_tmp("ff-escape");
+    let work = dir.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let outside = dir.join("outside.c");
+    let src = wrappable(&outside);
+    let inside = work.join("inside.c");
+    wrappable(&inside);
+    symlink("../outside.c", work.join("escape.c")).unwrap();
+    symlink("inside.c", work.join("local.c")).unwrap();
+    symlink("..", work.join("up")).unwrap();
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    symlink("../sub", work.join("down")).unwrap();
+    std::fs::write(
+        work.join("list"),
+        "escape.c\nlocal.c\nup/outside.c\ndown/../outside.c\n",
+    )
+    .unwrap();
+
+    let in_work = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(&work)
+            .args(["--column-limit", "40"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = in_work(&["--files-from", "list"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert!(
+        stderr.contains("escape.c")
+            && stderr.contains("up/outside.c")
+            && stderr.contains("down/../outside.c")
+            && stderr.contains("skipping"),
+        "stderr={stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), src);
+    assert_ne!(
+        std::fs::read_to_string(&inside).unwrap(),
+        src,
+        "a symlink that stays inside is still followed"
+    );
+
+    // Naming it on the command line is deliberate and follows it.
+    assert_eq!(in_work(&["escape.c"]).status.code(), Some(0));
+    assert_ne!(std::fs::read_to_string(&outside).unwrap(), src);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn files_from_skips_an_escape_spelled_through_a_symlinked_cwd() {
+    let tmp = fresh_tmp("ff-logical-cwd");
+    let proj = tmp.join("real");
+    let outside = tmp.join("outside");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let src = wrappable(&outside.join("v.c"));
+    std::os::unix::fs::symlink(&outside, proj.join("dl")).unwrap();
+    std::os::unix::fs::symlink(&proj, tmp.join("logical")).unwrap();
+
+    let list = format!("{}\n", tmp.join("logical/dl/v.c").display());
+    std::fs::write(tmp.join("list"), list).unwrap();
+    let out = Command::new(bin())
+        .args(["--column-limit", "40", "--files-from"])
+        .arg(tmp.join("list"))
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+
+    assert!(String::from_utf8_lossy(&out.stderr).contains("skipping"));
+    assert_eq!(std::fs::read_to_string(outside.join("v.c")).unwrap(), src);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1,10 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_COLUMN_LIMIT: usize = 80;
 const DEFAULT_TAB_WIDTH: usize = 8;
 const DEFAULT_INDENT_WIDTH: usize = 2;
+
+/// In the order clang-format itself tries them within one directory.
+const CONFIG_NAMES: [&str; 2] = [".clang-format", "_clang-format"];
+
+/// Far above any real style file; stops a runaway one from being slurped.
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UseTab {
@@ -68,7 +75,7 @@ pub fn resolve(file: &Path, cli_col_override: Option<usize>) -> Result<Resolved>
     let under_cwd = file_abs.starts_with(&cwd_abs);
 
     let (column_limit, indent) =
-        read_keys(find_clang_format_for_paths(&file_dir, &cwd_abs, under_cwd));
+        read_keys(find_clang_format_for_paths(&file_dir, &cwd_abs, under_cwd)?);
 
     Ok(Resolved {
         column_limit,
@@ -132,7 +139,7 @@ pub fn resolve_cwd(cli_col_override: Option<usize>) -> Result<Resolved> {
     let cwd_abs = std::env::current_dir().context("read current working directory")?;
     let cwd_abs = std::fs::canonicalize(&cwd_abs).unwrap_or(cwd_abs);
 
-    let (column_limit, indent) = read_keys(walk_for_clang_format_text(&cwd_abs));
+    let (column_limit, indent) = read_keys(walk_for_clang_format_text(&cwd_abs)?);
 
     Ok(Resolved {
         column_limit,
@@ -154,26 +161,67 @@ fn read_keys(text: Option<String>) -> (usize, IndentConfig) {
 /// Walk the discovery precedence and return the first ".clang-format" content
 /// found: file-dir walk when the file is under cwd, cwd-anchored walk
 /// otherwise. One file governs every key we read.
-fn find_clang_format_for_paths(file_dir: &Path, cwd: &Path, under_cwd: bool) -> Option<String> {
-    if under_cwd {
-        walk_for_clang_format_text(file_dir)
-    } else {
-        walk_for_clang_format_text(cwd).or_else(|| walk_for_clang_format_text(file_dir))
+fn find_clang_format_for_paths(
+    file_dir: &Path,
+    cwd: &Path,
+    under_cwd: bool,
+) -> Result<Option<String>> {
+    if !under_cwd && let Some(text) = walk_for_clang_format_text(cwd)? {
+        return Ok(Some(text));
     }
+    walk_for_clang_format_text(file_dir)
 }
 
-fn walk_for_clang_format_text(start: &Path) -> Option<String> {
-    let mut cur: &Path = start;
-    loop {
-        let candidate = cur.join(".clang-format");
-        if let Ok(text) = std::fs::read_to_string(&candidate) {
-            return Some(text);
-        }
-        match cur.parent() {
-            Some(p) if p != cur => cur = p,
-            _ => return None,
+fn walk_for_clang_format_text(start: &Path) -> Result<Option<String>> {
+    for dir in start.ancestors() {
+        for name in CONFIG_NAMES {
+            if let Some(text) = read_config(&dir.join(name))? {
+                return Ok(Some(text));
+            }
         }
     }
+    Ok(None)
+}
+
+/// "None" only when there is no such file. Anything else that goes wrong is an
+/// error: carrying on would silently apply some other file's settings.
+fn read_config(path: &Path) -> Result<Option<String>> {
+    let context = || format!("read style file: {}", path.display());
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+
+        // A dangling symlink is a style file that cannot be read, not a missing
+        // one.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path).is_err() =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(context),
+    };
+
+    // Checked before opening: opening a FIFO blocks until a writer shows up.
+    if !meta.is_file() {
+        bail!("style file is not a regular file: {}", path.display());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
+        .with_context(context)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        bail!(
+            "style file is larger than {MAX_CONFIG_BYTES} bytes: {}",
+            path.display()
+        );
+    }
+
+    // The keys read here are ASCII, so a stray byte in a comment is no reason
+    // to reject the file. A BOM would hide a key on the first line.
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(Some(
+        text.strip_prefix('\u{feff}').unwrap_or(&text).to_string(),
+    ))
 }
 
 fn parse_indent_config(text: &str) -> Option<IndentConfig> {
@@ -281,7 +329,9 @@ fn parse_column_limit(text: &str) -> Option<usize> {
 
 #[cfg(test)]
 fn walk_for_clang_format(start: &Path) -> Option<usize> {
-    walk_for_clang_format_text(start).and_then(|text| parse_column_limit(&text))
+    walk_for_clang_format_text(start)
+        .unwrap()
+        .and_then(|text| parse_column_limit(&text))
 }
 
 fn skip_spaces(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
@@ -413,7 +463,9 @@ mod tests {
         )
         .unwrap();
 
-        let text = find_clang_format_for_paths(&file_dir, &cwd, false).unwrap();
+        let text = find_clang_format_for_paths(&file_dir, &cwd, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(parse_column_limit(&text), None);
     }
 
@@ -431,7 +483,9 @@ mod tests {
         )
         .unwrap();
 
-        let text = find_clang_format_for_paths(&file_dir, &cwd, false).unwrap();
+        let text = find_clang_format_for_paths(&file_dir, &cwd, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(parse_column_limit(&text), Some(100));
     }
 
@@ -449,7 +503,7 @@ mod tests {
         // test's premise breaks. Skip cleanly in that environment instead of
         // failing. The precedence rule itself is still pinned by the sibling
         // test outside_cwd_cwd_walk_wins_when_it_has_column_limit.
-        if walk_for_clang_format_text(&cwd).is_some() {
+        if walk_for_clang_format_text(&cwd).unwrap().is_some() {
             eprintln!(
                 "skip outside_cwd_falls_back_to_file_dir_when_cwd_finds_nothing: ancestor .clang-format exists above {}",
                 cwd.display()
@@ -462,7 +516,9 @@ mod tests {
         )
         .unwrap();
 
-        let text = find_clang_format_for_paths(&file_dir, &cwd, false).unwrap();
+        let text = find_clang_format_for_paths(&file_dir, &cwd, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(parse_column_limit(&text), Some(120));
     }
 

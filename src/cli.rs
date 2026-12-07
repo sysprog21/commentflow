@@ -13,6 +13,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io::Write;
 
 use crate::parse::Language;
 
@@ -62,6 +63,25 @@ Usage: commentflow [OPTIONS] <PATHS>...
 
 For more information, try '--help'.
 ";
+
+/// Write a string to stdout. See "with_stdout" for the error handling.
+pub fn write_stdout(s: &str) -> std::io::Result<()> {
+    with_stdout(|out| out.write_all(s.as_bytes()))
+}
+
+/// Run "write" against stdout, treating a broken pipe as success. A Unix filter
+/// ("commentflow - ... | head") must exit cleanly when its reader goes away,
+/// not panic the way "print!" does on EPIPE. The flush is part of the write:
+/// an error on buffered output would otherwise be dropped.
+pub(crate) fn with_stdout(
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    match write(&mut out).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e),
+        _ => Ok(()),
+    }
+}
 
 /// Explicit source language for the stdin ("-") source, which has no file
 /// extension to detect from.
@@ -200,7 +220,10 @@ impl Args {
         match Args::try_parse_from(argv) {
             Ok(args) => args,
             Err(ParseError::Help) => {
-                print!("{USAGE}");
+                if let Err(e) = write_stdout(USAGE) {
+                    eprintln!("commentflow: write to stdout: {e}");
+                    std::process::exit(2);
+                }
                 std::process::exit(0);
             }
             Err(ParseError::Message(m)) => {

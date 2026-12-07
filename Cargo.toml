@@ -17,5 +17,9 @@ anyhow = "=1.0.104"
 similar = "=3.1.2"
 unicode-width = "=0.2.2"
 
+# Carries ACLs and other extended attributes across the atomic rewrite.
+[target.'cfg(unix)'.dependencies]
+xattr = "=1.7.0"
+
 [profile.release]
 lto = "thin"
